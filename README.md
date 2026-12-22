@@ -4,6 +4,12 @@
 
 **简体中文** | [English](README.en.md)
 
+本仓库的 [GitHub Actions](https://github.com/sk-d847n/ZWRT-SK-D847N/actions/workflows/sk-d847n.yml) 只构建**创维 SK-D847N 移动版（vid=2）**。推送到 `next` 或在该分支手动运行工作流，构建并校验成功后会自动发布到 [Releases](https://github.com/sk-d847n/ZWRT-SK-D847N/releases/latest)。
+
+- 首次安装请阅读 [SK-D847N 刷机指南](docs/flashing/ttl-flash-sk-d847n.md)。`initramfs.itb` 用于内存引导，`squashfs-sysupgrade.bin` 用于正式安装和后续升级。手动下载后可用 `sha256sums` 核对文件。
+- 在 LuCI 的「服务 → Tailscale」中登录并管理设备。固件预装 `tailscale`、`luci-app-tailscale-community` 和简体中文语言包。
+- 在「系统 → SK-D847N 在线升级」中检查本仓库的最新版本。设备需能通过 HTTPS 访问 GitHub 及其发布文件。插件会校验升级包并等待确认，默认保留配置。升级前请先备份。
+
 基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `openwrt-25.12`（Linux `7.3.10`）的中兴 **ZX279133 / ZX279132 / ZX279131** 路由器与 10G 光猫开源固件。
 
 本项目旨在用全套开源驱动替代原厂老旧内核与闭源模块，在保持标准 OpenWrt / ImmortalWrt 使用习惯和软件生态的同时，完整发挥中兴自研芯片的 NPU 硬件转发、万兆光口接入与无线硬件加速能力。
@@ -106,7 +112,7 @@
 cat > .config <<'EOF'
 CONFIG_TARGET_zte=y
 CONFIG_TARGET_zte_zx279133=y
-CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y
 EOF
 # 若编译 ZX279131 平台机型，请改用 CONFIG_TARGET_zx279131=y 与 CONFIG_TARGET_zx279131_generic_DEVICE_ruijie_t60g=y
 make defconfig

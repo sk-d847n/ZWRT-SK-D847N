@@ -1,0 +1,99 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -eu
+umask 077
+releases=https://github.com/sk-d847n/ZWRT-SK-D847N/releases
+image=zwrt-zte-zx279133-skyworth_sk-d847n-squashfs-sysupgrade.bin
+work=/var/run/sk-d847n-upgrade
+
+fail() {
+	echo "$1" >&2
+	exit 1
+}
+
+fetch() {
+	curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 "$@"
+}
+
+latest() {
+	meta=$(fetch --max-time 15 --max-filesize 4096 "$releases/latest/download/sk-d847n.json") ||
+		fail '无法读取 GitHub Release，请检查网络、系统时间和发布状态。'
+	tag=$(jsonfilter -s "$meta" -e '@.tag')
+	hash=$(jsonfilter -s "$meta" -e '@.sha256')
+	size=$(jsonfilter -s "$meta" -e '@.size')
+	case "$tag$hash$size" in
+		*[!a-z0-9.-]*) fail '升级信息含有非法字符。' ;;
+	esac
+	echo "$tag" | grep -Eq '^sk-d847n-[0-9]+\.[0-9]+$' || fail '无效的版本号。'
+	echo "$hash" | grep -Eq '^[0-9a-f]{64}$' || fail '无效的 SHA-256。'
+	echo "$size" | grep -Eq '^[1-9][0-9]{0,8}$' || fail '无效的固件大小。'
+	[ "$size" -lt $((196 * 1024 * 1024)) ] || fail '固件过大。'
+}
+
+verify() {
+	[ "$(wc -c < "$image")" -eq "$size" ] &&
+		[ "$(sha256sum "$image" | cut -d' ' -f1)" = "$hash" ] &&
+		/sbin/sysupgrade -T "$image"
+}
+
+# The download can take much longer than rpcd's file.exec timeout.
+download() {
+	if fetch --max-time 900 --max-filesize "$size" -o "$image" "$releases/download/$tag/$image" &&
+		verify; then
+		echo "$hash" > ready
+	else
+		rm -f "$image"
+		echo failed > ready
+	fi
+}
+
+[ "$(cat /tmp/sysinfo/board_name)" = 'skyworth,sk-d847n' ] || fail '设备型号不匹配。'
+mkdir -p "$work"
+cd "$work"
+
+case "$1" in
+	check)
+		latest
+		echo "$meta"
+		exit 0
+		;;
+	status)
+		if [ -s ready ]; then cat ready; else echo pending; fi
+		exit 0
+		;;
+esac
+
+exec 9>lock
+flock -n 9 || fail '已有升级任务正在运行。'
+[ ! -d /tmp/sysupgrade.start.lock ] || fail '系统正在升级。'
+
+case "$1" in
+	download)
+		latest
+		[ "$hash" = "$2" ] || fail '发布版本已变化，请重新检查。'
+		rm -f ready "$image"
+		# Leave space in tmpfs for checking the 32 MiB kernel slot and saving settings.
+		available=$(df -k . | awk 'END {print $4}')
+		[ "$available" -gt $((size / 1024 + 40960)) ] || fail '临时存储空间不足。'
+		echo "$size" > size
+		download </dev/null >/dev/null 2>&1 &
+		;;
+	cancel)
+		rm -f ready size "$image"
+		;;
+	install)
+		hash=$(cat ready)
+		size=$(cat size)
+		[ "$hash" = "$2" ] || fail '固件已变化，请重新下载。'
+		verify || fail '固件校验失败，请重新下载。'
+		case "$3" in
+			keep) set -- ;;
+			reset) set -- -n ;;
+			*) fail '无效的升级参数。' ;;
+		esac
+		LUCI_SYSUPGRADE_ALLOWED_IMG="$work/$image" \
+			/usr/libexec/luci-sysupgrade-start "$@" "$work/$image"
+		;;
+	*) exit 1 ;;
+esac

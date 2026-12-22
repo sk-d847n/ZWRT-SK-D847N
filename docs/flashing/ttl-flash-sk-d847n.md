@@ -9,10 +9,12 @@
 
 ## 一、所需固件文件
 
+请从[本仓库的同一个 Release](https://github.com/sk-d847n/ZWRT-SK-D847N/releases/latest) 下载两个镜像和 `sha256sums`，在下载目录执行 `sha256sum -c sha256sums`。预装 Tailscale 后内存引导包可能超过原厂分区可用空间，建议使用 TTL + TFTP。未确认封装后的大小和坏块余量前，请勿擦写 `mtd3`。
+
 | 用途 | 文件名 |
 | :--- | :--- |
-| **1. 内存引导包**（放进 TFTP 目录，或封装 480B 厂商头后免拆写 `mtd3`） | `immortalwrt-zte-zx279133-skyworth_sk-d847n-initramfs.itb` |
-| **2. 正式持久化包**（在内存版中刷入） | `immortalwrt-zte-zx279133-skyworth_sk-d847n-squashfs-sysupgrade.bin` |
+| **1. 内存引导包**（放进 TFTP 目录，或封装 480B 厂商头后免拆写 `mtd3`） | `zwrt-zte-zx279133-skyworth_sk-d847n-initramfs.itb` |
+| **2. 正式持久化包**（在内存版中刷入） | `zwrt-zte-zx279133-skyworth_sk-d847n-squashfs-sysupgrade.bin` |
 
 ---
 
@@ -36,7 +38,7 @@
 ```text
 setenv ipaddr 192.168.1.1
 setenv serverip 192.168.1.100
-tftpboot 0x88000000 immortalwrt-zte-zx279133-skyworth_sk-d847n-initramfs.itb
+tftpboot 0x88000000 zwrt-zte-zx279133-skyworth_sk-d847n-initramfs.itb
 bootm 0x88000000#conf@133
 ```
 
@@ -49,10 +51,10 @@ bootm 0x88000000#conf@133
 通过 LuCI（**系统 → 备份与升级**，取消勾选“保留配置”）或 SSH 执行：
 
 ```bash
-sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d847n-squashfs-sysupgrade.bin
+sysupgrade -n /tmp/zwrt-zte-zx279133-skyworth_sk-d847n-squashfs-sysupgrade.bin
 ```
 
-升级脚本将自动写入 `kernel1`（`32 MiB @ 0x02200000`）并建立 `196 MiB` 跨段拼接动态 UBI（`ubiconcat0` `32M @ 0x00200000` + `ubiconcat1` `164M @ 0x05c00000`，可用 `/overlay` 约 `149.3M`）。重启后原厂 `zxboot` 会自动跳过 `kernel0` 并从 `kernel1`（`conf@133`）引导正式系统。
+升级脚本将自动写入 `kernel1`（`32 MiB @ 0x02200000`）并建立 `196 MiB` 跨段拼接动态 UBI（`ubiconcat0` `32M @ 0x00200000` + `ubiconcat1` `164M @ 0x05c00000`，`/overlay` 可用容量取决于固件大小）。重启后原厂 `zxboot` 会自动跳过 `kernel0` 并从 `kernel1`（`conf@133`）引导正式系统。
 
 ---
 

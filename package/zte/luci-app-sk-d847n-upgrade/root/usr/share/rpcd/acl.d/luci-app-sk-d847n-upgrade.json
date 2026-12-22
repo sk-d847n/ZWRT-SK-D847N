@@ -1,0 +1,22 @@
+{
+	"luci-app-sk-d847n-upgrade": {
+		"description": "Check and install SK-D847N firmware releases",
+		"read": {
+			"ubus": { "file": [ "read", "exec" ] },
+			"file": {
+				"/usr/share/sk-d847n-release": [ "read" ],
+				"/usr/libexec/sk-d847n-upgrade check": [ "exec" ],
+				"/usr/libexec/sk-d847n-upgrade status": [ "exec" ],
+				"/tmp/sysupgrade.err": [ "read" ]
+			}
+		},
+		"write": {
+			"ubus": { "file": [ "exec" ] },
+			"file": {
+				"/usr/libexec/sk-d847n-upgrade download *": [ "exec" ],
+				"/usr/libexec/sk-d847n-upgrade install *": [ "exec" ],
+				"/usr/libexec/sk-d847n-upgrade cancel": [ "exec" ]
+			}
+		}
+	}
+}

@@ -15,6 +15,8 @@ define Device/skyworth_sk-d847n
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
+	tailscale luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn \
+	luci-app-sk-d847n-upgrade \
 	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := skyworth,sk-d847n
 endef
