@@ -1130,6 +1130,18 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 
 static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o);
 
+/* Another slave carries traffic: the laser has to stay on */
+static bool zx201_other_onu_in_service(const struct fttr_ctx *ctx, const struct fttr_onu *o)
+{
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *n = &ctx->onus[i];
+
+		if (n != o && n->present && n->online && n->state == ONU_STATE_OMCI_SYNCED)
+			return true;
+	}
+	return false;
+}
+
 /*
  * No setting is clean. Losing the downstream makes the ONU lock again, most
  * likely with a better phase. Only done when no other ONU would be cut off.
@@ -1142,6 +1154,10 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 
 	if (zx201_online_count(ctx) != 1 || ctx->relocks >= FTTR_MAX_RELOCKS ||
 	    ctx->relight_pending)
+		return false;
+	/* In service, and alone only while another slave ranges again */
+	if (o->state == ONU_STATE_OMCI_SYNCED && ctx->rereg_mono > 0 &&
+	    mono_now - ctx->rereg_mono < FTTR_REREG_HOLD_SEC)
 		return false;
 	if (check_backoff && ctx->relock_mono > 0 &&
 	    mono_now - ctx->relock_mono < ctx->relock_wait)
@@ -1400,6 +1416,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			if (!o || o->blocked || (!ctx->cfg.auto_auth && !o->whitelisted))
 				continue;
 
+			o->enable_sn_left = 0;
 			o->last_seen_mono = mono_now;
 			/* Repeated answers to the same SN_Request need one Assign_ONU-ID */
 			if (o->state == ONU_STATE_O4_RANGING && o->assign_mono == mono_now)
@@ -1486,6 +1503,9 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			ctx->bip_watch_valid = false;
 			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
+			o->omci_timeouts = 0;
+			o->omci_loss = 0;
+			o->sync_unanswered = 0;
 			(void)omci_olt_provision_onu(ctx, o);
 			*mask_changed = true;
 			fprintf(stderr, "zte-fttrd: O4->O5 ONLINE onu=%u SN=%s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
@@ -1539,6 +1559,29 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 		t3 = o->t3_ranged;
 	}
 	return t3 ? t3 : FTTR_T3_RANGED;
+}
+
+/*
+ * A slave let in again that has not answered since may have missed the message
+ * (dark, fibre out). One that missed the 0xff before it is still in O5 and
+ * ignores SN_Request, so Deactivate_ONU-ID goes along; in O7 it does nothing.
+ * Bound retries so a permanently unplugged slave does not flood PLOAMd forever.
+ */
+static void zx201_repeat_enable_sn(struct fttr_ctx *ctx)
+{
+	static const uint8_t none[10];
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+		uint8_t msg[10] = { 0x00U };
+
+		if (!o->present || o->blocked || o->online || !o->enable_sn_left)
+			continue;
+		o->enable_sn_left--;
+		memcpy(msg + 1, o->raw_sn, 8);
+		zx201_send_ploamd_repeat(ctx, 0xffU, 0x06U, msg, 3);
+		zx201_send_ploamd_repeat(ctx, o->onu_id, 0x05U, none, 3);
+	}
 }
 
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
@@ -1604,6 +1647,8 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		static const uint8_t overhead[10] = {
 			0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
 		};
+
+		zx201_repeat_enable_sn(ctx);
 		zx201_send_ploamd_repeat(ctx, 0xffU, 0x01U, overhead, 3);
 		zx201_send_burst_length(ctx, 0xffU, t3);
 		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -1648,6 +1693,18 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			continue;
 		}
 		active = true;
+		/* Not zx201_relock(): the other slave would lose its service */
+		if (ctx->urx_2x && fttr_rereg_due(o, mono_now) &&
+		    zx201_other_onu_in_service(ctx, o)) {
+			o->reregs++;
+			o->rereg_mono = mono_now;
+			ctx->rereg_mono = mono_now;
+			fprintf(stderr, "zte-fttrd: onu=%u SN=%s %u OMCI runs timed out and its answers get lost, registering it again (%u/%u)\n",
+				o->onu_id, o->sn, o->omci_timeouts, o->reregs, FTTR_REREG_MAX);
+			zx201_onu_offline(ctx, o);
+			mask_changed = true;
+			continue;
+		}
 		(void)zx201_reg_write(ctx, ZX201_REG_RSSI_TRIG,
 				      0xc100002bU | ((uint32_t)o->onu_id << 8));
 		usleep(1000);
@@ -1687,7 +1744,10 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 		zx201_parse_gpon_sn(o->sn, o->raw_sn);
 	memcpy(msg + 1, o->raw_sn, 8);
 
+	bool was_blocked = o->blocked;
+
 	o->blocked = isolate;
+	o->enable_sn_left = (!isolate && was_blocked && !o->online) ? 120U : 0U;
 	if (isolate) {
 		o->online = false;
 		o->online_since_mono = 0;
@@ -1697,6 +1757,7 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 		o->state = ONU_STATE_OFFLINE;
 	}
 	fttr_sync_datapath_sysfs(ctx, false);
+	zx201_send_ploamd_repeat(ctx, 0xffU, 0x06U, msg, 2);
 	return zx201_send_ploamd(ctx, 0xffU, 0x06U, msg);
 }
 
