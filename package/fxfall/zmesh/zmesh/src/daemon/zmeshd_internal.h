@@ -112,6 +112,7 @@ struct zmesh_remote_sta {
 	int64_t                assoc_ms;     /* when it associated, 0 = not known */
 	uint64_t               block_ms;     /* last Client Association Control about it */
 	uint8_t                source_mask;
+	uint8_t                metric_caps;  /* latest STA_CAPS, display only */
 };
 
 struct zmesh_cmdu_reasm {
@@ -315,6 +316,7 @@ struct zmeshd_state {
 	 * hostapd, no Renew; IPC and module poll entries only.
 	 */
 	bool                       mgmt_only;
+	uint8_t                    bh_policy; /* ZMESH_BH_MODE_*: survives st->bh wipe for EasyMesh WDS */
 	struct zmesh_wsc_backhaul  bh;	/* for the slaves, present: not wired only */
 
 	/* Enterprise AC v3.1 store, 6-domain reconciler scratch & off-stack poll buffers */
@@ -469,6 +471,8 @@ ZMESHD_FUNC bool host_get_node_cred(void *host_ctx,
 			       struct zmesh_node_cred *out);
 ZMESHD_FUNC bool host_is_node_unbound(void *host_ctx, const uint8_t al_mac[6]);
 ZMESHD_FUNC uint16_t host_next_mid(void *host_ctx);
+ZMESHD_FUNC void zmeshd_report_client(struct zmeshd_state *st, const uint8_t node_al[6],
+				 const struct zmesh_client_ir *cli, uint8_t metric_caps);
 ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 			       const struct zmesh_client_ir *cli);
 ZMESHD_FUNC int host_send_cmdu_frag(void *host_ctx, const uint8_t dst_mac[6],

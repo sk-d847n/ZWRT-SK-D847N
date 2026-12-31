@@ -7,9 +7,9 @@
 
 ---
 
-## 一、原厂 `mtd01_u-boot.bin`、`others` 与 `133s` SecBoot 逆向现状
+## 一、原厂 `mtd01_u-boot.bin`、`others` 与 `133s` SecBoot 分区结构分析
 
-基于原厂 SPI-NAND 完整提取的 `mtd01_u-boot.bin`（`3 MiB`）、`mtd02_others.bin`（`2 MiB`）与 `mtd07/08_kernel1/2.bin`（各 `48 MiB`）二进制实测结构如下：
+基于用户自行备份的 SPI-NAND `mtd01_u-boot.bin`（`3 MiB`）、`mtd02_others.bin`（`2 MiB`）与 `mtd07/08_kernel1/2.bin`（各 `48 MiB`）实测分区结构如下：
 
 ### 1. `u-boot` 分区（`mtd0`，`0x00000000..0x00300000`）内部精确布局
 
@@ -139,7 +139,7 @@ bootm 0x88000000#config-1
    ip link show
    zte-ponctl status
    ```
-   - **2.5G 网口多批次 PHY 核验**：原厂 `kmodule` 同时包含 `rlt8226b.ko` 与 `zx279051.ko` 两套候选驱动。当前 DTS 默认 `compatible = "ethernet-phy-ieee802.3-c45"` 自动匹配主流批次 **Realtek `RTL8226B` / `RTL8221B`**（对应原厂 `bdinfo` `"phy_RTL8226"`）。若发现 `lan2~lan4` 正常而 `lan1` 未识别到 PHY，可执行 `mdio 19000000.mdio mmd 1:7 raw 2` 查看：若返回 `0x84b9`（中兴自研 `ZX279051`），只需将 `zx279133-zte-g7615v2.dts` 中 `ethernet-phy@1` 的 `compatible` 改为 `"ethernet-phy-id0000.84b9"` 重新编译即可驱动。
+   - **2.5G 网口多批次 PHY 核验**：不同硬件批次可能搭载 **Realtek `RTL8226B` / `RTL8221B`** 或 **`ZX279051`** 2.5G PHY。当前 DTS 默认 `compatible = "ethernet-phy-ieee802.3-c45"` 自动匹配主流批次 **Realtek `RTL8226B` / `RTL8221B`**（对应原厂 `bdinfo` `"phy_RTL8226"`）。若发现 `lan2~lan4` 正常而 `lan1` 未识别到 PHY，可执行 `mdio 19000000.mdio mmd 1:7 raw 2` 查看：若返回 `0x84b9`（中兴自研 `ZX279051`），只需将 `zx279133-zte-g7615v2.dts` 中 `ethernet-phy@1` 的 `compatible` 改为 `"ethernet-phy-id0000.84b9"` 重新编译即可驱动。
    - **联通 10G-EPON 局端型号兼容提示**：`zte-pond` 默认从机型名自动推导 `equipment_id="G7615V2"`（XG-PON OMCI 及 CTC 3.0 16 字节扩展型号均直发 `"G7615V2"`），而 CTC OAM 4 字节短型号默认截取前 4 位 `"G761"`。若遇到部分联通 EPON OLT 严格校验原厂 4 字节短型号 `"6152"`，可在刷好正式系统后执行 `uci set pon.main.onu_model='6152' && uci commit pon && /etc/init.d/zte-pond restart`。
 
 ### 第 4 步：在内存版中格式化 `ubi`（`mtd7`）并刷入正式持久化固件

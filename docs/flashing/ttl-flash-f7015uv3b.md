@@ -7,9 +7,9 @@
 
 ---
 
-## 一、原厂 `mtd01_u-boot.bin` 与 `133s` SecBoot 逆向现状
+## 一、原厂 `mtd01_u-boot.bin` 与 `133s` SecBoot 分区结构分析
 
-基于原厂 SPI-NAND 提取的 `mtd01_u-boot.bin`（`3 MiB`，`0x00000000..0x00300000`）二进制结构实测结果如下：
+基于用户自行备份的 SPI-NAND `mtd01_u-boot.bin`（`3 MiB`，`0x00000000..0x00300000`）实测分区结构如下：
 
 ### 1. `u-boot` 分区（`mtd0`）内部精确布局
 
@@ -43,7 +43,7 @@ versioninfo=U-Boot V3.0.0P1N8 20251103223611 0x4700000 0x01 0x83 0x83 0x540000
 2. **为什么不能走原厂 `zxboot`**：原厂 `bootcmd=zxboot` 会读取 `kernel1`（`0x01700000`）或 `kernel2`（`0x04700000`）的 `0x99999999` 容器并强制校验 `+0x200` 处的 `133s`（`V03.00.0022`）RSA 签名与 AES 密文，开源固件无法通过 `zxboot` 验签。
 3. **为什么采用“先纯内存引导并完成升级、最后改环境”流程**：
    - 在同架构 `133s` 已实测机型（如 `F7005MV3`）上，原厂 U-Boot 的标准 `bootm` 命令未接入 `zxboot` 专有验签链，将 `bootcmd` 改为 `mtd read kernel 0x88000000; bootm 0x88000000#config-1` 即可直接引导裸 FIT 镜像。
-   - 但本机搭载的 **`U-Boot V3.0.0P1N8`（`2025-11-03`）主程序本体处于 `133s` 加密态**，静态逆向无法在脱离真机的情况下提前断言该版本是否新增了：① 串口打断口令锁、② `bootm` 命令裁剪/FIT 验签、或 ③ 重启自动将 `bootcmd` 重置回 `zxboot` 的自愈逻辑。
+   - 但本机搭载的 **`U-Boot V3.0.0P1N8`（`2025-11-03`）主程序本体处于 `133s` 加密态**，脱离真机无法提前确认该版本是否新增了：① 串口打断口令锁、② `bootm` 命令裁剪/FIT 验签、或 ③ 重启自动将 `bootcmd` 重置回 `zxboot` 的自愈逻辑。
    - 因此，**首次上机务必严格按下方“先 TFTP 纯内存启动验证 → 备份全分区 → 在内存版刷入正式固件 → 最后在升级重启时进入 U-Boot 修改并保存环境变量”的顺序操作**（确保在内存版未验证正常及正式包未刷入前，绝不提前改写原厂 `env`）。
 
 ---
@@ -123,7 +123,7 @@ bootm 0x88000000#config-1
    ip link show
    zte-ponctl status
    ```
-   - **2.5G PHY 多批次说明**：原厂固件同时内置了 `rlt8226b.ko`、`zx279051.ko` 与 `jl4201.ko` 三种候选驱动。当前设备树默认 `compatible = "ethernet-phy-ieee802.3-c45"` 原生匹配主流批次 **Realtek `RTL8221B` / `RTL8226B`**（对应 `bdinfo` `"phy_RTL8226"`）。若发现 `lan2~lan4` 正常但 `lan1` 未绑定 PHY，可执行 `mdio 19000000.mdio mmd 1:7 raw 2` 与 `mdio 19000000.mdio mmd 1:1 raw 2 3` 查看寄存器：
+   - **2.5G PHY 多批次说明**：不同硬件批次可能搭载 **Realtek `RTL8221B` / `RTL8226B`**、**`ZX279051`** 或 **`JL4201`** 2.5G PHY。当前设备树默认 `compatible = "ethernet-phy-ieee802.3-c45"` 原生匹配主流批次 **Realtek `RTL8221B` / `RTL8226B`**（对应 `bdinfo` `"phy_RTL8226"`）。若发现 `lan2~lan4` 正常但 `lan1` 未绑定 PHY，可执行 `mdio 19000000.mdio mmd 1:7 raw 2` 与 `mdio 19000000.mdio mmd 1:1 raw 2 3` 查看寄存器：
      - 若 `MMD 7 reg 2` 返回 `0x84b9`（中兴自研 `ZX279051`）：只需将 `zx279133-zte-f7015uv3b.dts` 中 `ethernet-phy@1` 的 `compatible` 改为 `"ethernet-phy-id0000.84b9"` 重新编译即可驱动；
      - 若 `MMD 1 reg 2/3` 返回 `0x937c` / `0x4050`（景略 `JL4201`）：请提交 Issue 附上寄存器输出以便补充专用 PHY 驱动。
 

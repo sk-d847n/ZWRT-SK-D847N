@@ -7,14 +7,9 @@ shifted out LSB-first over DATA/CLK/LATCH (plus optional OE) active-low
 lines. Only DT-declared child LEDs are registered, keeping their fwnodes
 valid for trigger-sources (e.g. ledtrig-usbport).
 
-Support boards that share clock/latch pads with &spifc via DT-declared
-raw GPIO numbers, a "gpio-borrow" pinctrl state and a sleepable workqueue
-holding zx_sfc_pinmux_lock(), plus optional bi-color LED interlock and
-polarity/delay attributes. Existing gpiod-based boards are unchanged.
-
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/leds/zte,zx279133-led-sr.yaml
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,111 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -28,14 +23,8 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +
 +description: |
 +  Boards with a full front panel on ZX279133 drive their LEDs through a
-+  serial shift register instead of individual GPIOs. The register is
-+  clocked out LSB first and latched; the panel is wired active low unless
-+  "active-high" is specified.
-+
-+  Boards whose clock/latch pads are shared with &spifc (SPI-NAND) describe
-+  their GPIO numbers with "zte,gpio-numbers" and set "zte,spifc-shared":
-+  the driver borrows the pads under a "gpio-borrow" pinctrl state while
-+  holding the SPIFC pinmux mutex and refreshes from a sleepable workqueue.
++  serial shift register instead of individual GPIOs.  The register is
++  clocked out LSB first and latched; the panel is wired active low.
 +
 +properties:
 +  compatible:
@@ -58,39 +47,44 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +    maxItems: 1
 +
 +  reset-gpios:
-+    description: Optional GPIO connected to the shift register reset (/MR).
++    description: Optional active-low GPIO connected to shift register SRCLR#.
 +    maxItems: 1
++
++  zte,shared-spi:
++    description:
++      Optional phandle to a SPI controller whose pads are transiently borrowed
++      for shift-register clock/latch under spi_bus_lock().
++    $ref: /schemas/types.yaml#/definitions/phandle
++
++  zte,shared-spi-pinctrl-state:
++    description:
++      Pinctrl state name on the shared SPI controller that muxes the borrowed
++      clock/latch pads to GPIO (defaults to "led-gpio").
++    $ref: /schemas/types.yaml#/definitions/string
++
++  zte,shared-gpio-bank:
++    description:
++      Phandle to the ZX279133/ZX279132 GPIO bank owning the shared clock and
++      latch pads (required when zte,shared-spi is set).
++    $ref: /schemas/types.yaml#/definitions/phandle
++
++  zte,shared-clock-bit:
++    description: Bit offset (0..15) in zte,shared-gpio-bank for the shared clock pad.
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++
++  zte,shared-latch-bit:
++    description: Bit offset (0..15) in zte,shared-gpio-bank for the shared latch pad.
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
 +
 +  num-leds:
 +    description: Number of shift-register outputs.
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 1
 +    maximum: 32
-+
-+  active-high:
-+    description: Panel is wired active high instead of active low.
-+    type: boolean
-+
-+  zte,delay-us:
-+    description: Delay between DATA/CLK transitions, in microseconds.
-+    $ref: /schemas/types.yaml#/definitions/uint32
-+    maximum: 100
-+
-+  zte,gpio-numbers:
-+    description: >
-+      Raw global GPIO numbers (data, clock, latch, optional output-enable,
-+      optional reset) for boards where those pads are shared with another
-+      controller and must not be claimed through pinctrl by this consumer.
-+      Alternative to data-gpios/clock-gpios/latch-gpios.
-+    $ref: /schemas/types.yaml#/definitions/uint32-array
-+    minItems: 3
-+    maxItems: 5
-+
-+  zte,spifc-shared:
-+    description: >
-+      Clock/latch pads are shared with &spifc; borrow them through
-+      zx_sfc_pinmux_lock()/unlock() and coalesce refreshes in a workqueue.
-+    type: boolean
 +
 +  "#address-cells":
 +    const: 1
@@ -106,17 +100,25 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +      reg:
 +        description: Shift-register bit index.
 +        maxItems: 1
-+      zte,inhibit-bit:
-+        description: Bit index forced off when this LED is lit (bi-color lens).
-+        $ref: /schemas/types.yaml#/definitions/uint32
 +    required:
 +      - reg
 +
 +required:
 +  - compatible
++  - data-gpios
 +  - num-leds
 +  - "#address-cells"
 +  - "#size-cells"
++
++oneOf:
++  - required:
++      - clock-gpios
++      - latch-gpios
++  - required:
++      - zte,shared-spi
++      - zte,shared-gpio-bank
++      - zte,shared-clock-bit
++      - zte,shared-latch-bit
 +
 +additionalProperties: false
 --- a/drivers/leds/Kconfig
@@ -154,7 +156,7 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
  
 --- /dev/null
 +++ b/drivers/leds/leds-zx279133-sr.c
-@@ -0,0 +1,547 @@
+@@ -0,0 +1,624 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 front-panel LED shift register
@@ -163,13 +165,14 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 + * output-enable / reset) GPIOs. One refresh shifts all configured bits out
 + * LSB first and latches them. The panel is wired active low: a 0 bit sinks
 + * current and lights the LED, so the driver tracks "bit set = LED on"
-+ * internally and inverts on the wire (unless "active-high" is set).
++ * internally and inverts on the wire.
 + *
-+ * Boards whose DATA/CLK/LATCH pads are shared with &spifc (SPI-NAND) can set
-+ * "zte,spifc-shared" together with "zte,gpio-numbers": the pads are driven
-+ * through the SoC GPIO registers during a short "gpio-borrow" pinctrl state
-+ * while holding zx_sfc_pinmux_lock(), and refreshes are coalesced in a
-+ * sleepable workqueue so no mutex_lock() can ever happen in atomic context.
++ * Boards where CLK/LATCH physically share pads with the SPI flash controller
++ * (e.g. ZX279132 G100: p3-9=gpio3.4/LE_LATCH, p3-11=gpio3.6/LED_CLK) specify
++ * zte,shared-spi so each refresh runs in a dedicated workqueue under
++ * spi_bus_lock(), transiently muxes the shared pads to GPIO via the SPI
++ * controller's pinctrl handle, shifts via atomic GPIO SET/CLEAR writes, and
++ * immediately restores the default SPIFC pinctrl state before unlocking.
 + */
 +
 +#include <linux/bitops.h>
@@ -180,40 +183,21 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +#include <linux/leds.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/pinctrl/consumer.h>
 +#include <linux/platform_device.h>
 +#include <linux/slab.h>
++#include <linux/spi/spi.h>
 +#include <linux/spinlock.h>
 +#include <linux/string.h>
 +#include <linux/sysfs.h>
 +#include <linux/workqueue.h>
 +
-+#if IS_ENABLED(CONFIG_SPI_ZX279133_SFC)
-+extern void zx_sfc_pinmux_lock(bool borrow);
-+extern void zx_sfc_pinmux_unlock(void);
-+#else
-+static inline void zx_sfc_pinmux_lock(bool borrow) {}
-+static inline void zx_sfc_pinmux_unlock(void) {}
-+#endif
-+
 +#define ZXSR_MAX_LEDS		32
-+
-+/* ZX279132/ZX279133 GPIO register layout (5 banks x 16 pins per bank). */
-+#define ZXSR_GPIO_BASE		0x10d10000
-+#define ZXSR_GPIO_BANKS		5
-+#define ZXSR_GPIO_MAX		(ZXSR_GPIO_BANKS * 16)
-+#define ZXSR_GPIO_STRIDE	0x40
 +#define ZXSR_GPIO_DIR		0x00
 +#define ZXSR_GPIO_SET		0x18
 +#define ZXSR_GPIO_CLEAR		0x1c
-+
-+enum zxsr_gpio_index {
-+	ZXSR_GPIO_DATA,
-+	ZXSR_GPIO_CLK,
-+	ZXSR_GPIO_LATCH,
-+	ZXSR_GPIO_OE,
-+	ZXSR_GPIO_RESET,
-+	ZXSR_GPIO_COUNT,
-+};
++#define ZXSR_GPIO_LINES		16
 +
 +struct zxsr;
 +
@@ -230,132 +214,164 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +	struct gpio_desc *clk;
 +	struct gpio_desc *latch;
 +	struct gpio_desc *oe;
-+	void __iomem *gpio_base;	/* zte,gpio-numbers (raw) mode only */
-+	u32 raw_gpio[ZXSR_GPIO_COUNT];
-+	u32 inhibit_mask[ZXSR_MAX_LEDS];
++	struct gpio_desc *rst;
 +	spinlock_t lock;
-+	struct work_struct work;
 +	unsigned int nleds;
 +	u32 bits;		/* 1 = LED on */
-+	u32 shifted;		/* last frame latched into the SR */
-+	unsigned long shifts;	/* total full-frame shifts */
-+	u32 delay_us;
-+	bool active_high;
-+	bool spifc_shared;
-+	bool raw_mode;
-+	bool has_oe;
++	bool shared_spi;
++	bool dirty;
++	bool quiesced;
++	bool shutting_down;
++#if IS_ENABLED(CONFIG_SPI)
++	struct spi_controller *spi_ctlr;
++	struct pinctrl *spi_pinctrl;
++	struct pinctrl_state *spi_default_state;
++	struct pinctrl_state *spi_gpio_state;
++	void __iomem *shared_gpio_base;
++	u16 shared_clk_mask;
++	u16 shared_latch_mask;
++	struct workqueue_struct *wq;
++	struct work_struct work;
++#endif
 +	struct zxsr_led leds[];
 +};
 +
-+static inline void zxsr_raw_set(struct zxsr *p, unsigned int idx, int val)
-+{
-+	unsigned int gpio = p->raw_gpio[idx];
-+	void __iomem *bank = p->gpio_base + (gpio / 16) * ZXSR_GPIO_STRIDE;
-+
-+	writew(BIT(gpio % 16),
-+	       bank + (val ? ZXSR_GPIO_SET : ZXSR_GPIO_CLEAR));
-+}
-+
-+static inline void zxsr_raw_output(struct zxsr *p, unsigned int idx, int val)
-+{
-+	unsigned int gpio = p->raw_gpio[idx];
-+	void __iomem *bank = p->gpio_base + (gpio / 16) * ZXSR_GPIO_STRIDE;
-+	u16 dir;
-+
-+	zxsr_raw_set(p, idx, val);
-+	dir = readw(bank + ZXSR_GPIO_DIR);
-+	writew(dir | BIT(gpio % 16), bank + ZXSR_GPIO_DIR);
-+}
-+
-+static inline void zxsr_line_set(struct zxsr *p, unsigned int idx, int val)
-+{
-+	switch (idx) {
-+	case ZXSR_GPIO_DATA:
-+		gpiod_set_value(p->data, val);
-+		break;
-+	case ZXSR_GPIO_CLK:
-+		gpiod_set_value(p->clk, val);
-+		break;
-+	case ZXSR_GPIO_LATCH:
-+		gpiod_set_value(p->latch, val);
-+		break;
-+	case ZXSR_GPIO_OE:
-+		if (p->oe)
-+			gpiod_set_value(p->oe, val);
-+		break;
-+	case ZXSR_GPIO_RESET:
-+		break;
-+	}
-+}
-+
-+/* Called with p->lock held (and zx_sfc_pinmux_lock() when spifc_shared). */
++/* Called with p->lock held (non-shared legacy GPIO mode). */
 +static void zxsr_shift(struct zxsr *p)
 +{
 +	unsigned int i;
 +	u32 bits = p->bits;
-+	int wire_on = p->active_high ? 1 : 0;
-+	int wire_off = !wire_on;
 +
-+	/* Blank the outputs while shifting, then latch and re-enable. */
-+	if (p->has_oe) {
-+		if (p->raw_mode)
-+			zxsr_raw_set(p, ZXSR_GPIO_OE, 1);
-+		else
-+			zxsr_line_set(p, ZXSR_GPIO_OE, 1);
-+	}
-+	if (p->raw_mode)
-+		zxsr_raw_set(p, ZXSR_GPIO_LATCH, 0);
-+	else
-+		zxsr_line_set(p, ZXSR_GPIO_LATCH, 0);
++	/* Active low panel: a 0 bit lights the LED. */
++	if (p->oe)
++		gpiod_set_value(p->oe, 1);
++	gpiod_set_value(p->latch, 0);
 +	for (i = 0; i < p->nleds; i++) {
-+		int data = (bits & BIT(i)) ? wire_on : wire_off;
-+
-+		if (p->raw_mode)
-+			zxsr_raw_set(p, ZXSR_GPIO_DATA, data);
-+		else
-+			zxsr_line_set(p, ZXSR_GPIO_DATA, data);
-+		if (p->delay_us)
-+			udelay(p->delay_us);
-+		if (p->raw_mode)
-+			zxsr_raw_set(p, ZXSR_GPIO_CLK, 0);
-+		else
-+			zxsr_line_set(p, ZXSR_GPIO_CLK, 0);
-+		if (p->delay_us)
-+			udelay(p->delay_us);
-+		if (p->raw_mode)
-+			zxsr_raw_set(p, ZXSR_GPIO_CLK, 1);
-+		else
-+			zxsr_line_set(p, ZXSR_GPIO_CLK, 1);
-+		if (p->delay_us)
-+			udelay(p->delay_us);
++		gpiod_set_value(p->data, !(bits & BIT(i)));
++		gpiod_set_value(p->clk, 0);
++		gpiod_set_value(p->clk, 1);
 +	}
-+	if (p->raw_mode)
-+		zxsr_raw_set(p, ZXSR_GPIO_LATCH, 1);
-+	else
-+		zxsr_line_set(p, ZXSR_GPIO_LATCH, 1);
-+	if (p->has_oe) {
-+		if (p->raw_mode)
-+			zxsr_raw_set(p, ZXSR_GPIO_OE, 0);
-+		else
-+			zxsr_line_set(p, ZXSR_GPIO_OE, 0);
-+	}
-+	p->shifts++;
++	gpiod_set_value(p->latch, 1);
++	if (p->oe)
++		gpiod_set_value(p->oe, 0);
 +}
 +
-+/* Called with p->lock held. */
-+static void zxsr_apply_inhibit(struct zxsr *p, unsigned int bit, bool on)
++#if IS_ENABLED(CONFIG_SPI)
++static void zxsr_put_spi_ctlr(void *data)
 +{
-+	unsigned long inhibit = p->inhibit_mask[bit];
-+	unsigned int i;
++	struct spi_controller *ctlr = data;
 +
-+	if (!on || !inhibit)
++	put_device(&ctlr->dev);
++}
++
++static void zxsr_put_pinctrl(void *data)
++{
++	struct pinctrl *pinctrl = data;
++
++	pinctrl_put(pinctrl);
++}
++
++static void zxsr_stop_shared_work(void *data)
++{
++	struct zxsr *p = data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&p->lock, flags);
++	p->shutting_down = true;
++	spin_unlock_irqrestore(&p->lock, flags);
++
++	cancel_work_sync(&p->work);
++	destroy_workqueue(p->wq);
++}
++
++/*
++ * Shift all bits out while holding spi_bus_lock() so SPI-NAND transactions
++ * cannot race with transient PINMUX switching on shared CLK/LATCH pads.
++ * Process context only.
++ */
++static void zxsr_shift_shared(struct zxsr *p, u32 bits)
++{
++	unsigned int i;
++	int ret;
++
++	spi_bus_lock(p->spi_ctlr);
++
++	/*
++	 * Pre-clear GPIO output latches before muxing away from SPIFC so
++	 * switching pads to GPIO cannot create a spurious rising edge on
++	 * SHCP (clock) or STCP (latch).
++	 */
++	writew(p->shared_latch_mask | p->shared_clk_mask,
++	       p->shared_gpio_base + ZXSR_GPIO_CLEAR);
++
++	ret = pinctrl_select_state(p->spi_pinctrl, p->spi_gpio_state);
++	if (ret) {
++		dev_err_ratelimited(p->dev,
++				    "failed to select shared GPIO pinctrl state: %d\n",
++				    ret);
++		pinctrl_select_state(p->spi_pinctrl, p->spi_default_state);
++		spi_bus_unlock(p->spi_ctlr);
 +		return;
-+	p->bits &= ~inhibit;
-+	for_each_set_bit(i, &inhibit, p->nleds) {
-+		if (p->leds[i].registered)
-+			p->leds[i].cdev.brightness = 0;
++	}
++
++	/* Active low panel: a 0 bit lights the LED, shifted LSB first. */
++	for (i = 0; i < p->nleds; i++) {
++		gpiod_set_value(p->data, !(bits & BIT(i)));
++		writew(p->shared_clk_mask,
++		       p->shared_gpio_base + ZXSR_GPIO_CLEAR);
++		udelay(1);
++		writew(p->shared_clk_mask,
++		       p->shared_gpio_base + ZXSR_GPIO_SET);
++		udelay(1);
++	}
++
++	/* Rising edge on STCP latches the shifted state into the outputs. */
++	writew(p->shared_latch_mask, p->shared_gpio_base + ZXSR_GPIO_SET);
++	udelay(1);
++
++	/*
++	 * Both shared lines are left HIGH so handing the pads back to SPIFC
++	 * produces either steady HIGH or a falling edge, never a rising edge.
++	 */
++	ret = pinctrl_select_state(p->spi_pinctrl, p->spi_default_state);
++	if (ret)
++		dev_err_ratelimited(p->dev,
++				    "failed to restore SPIFC pinctrl state: %d\n",
++				    ret);
++
++	if (p->oe)
++		gpiod_set_value(p->oe, 0);
++
++	spi_bus_unlock(p->spi_ctlr);
++}
++
++static void zxsr_shared_work(struct work_struct *work)
++{
++	struct zxsr *p = container_of(work, struct zxsr, work);
++	unsigned long flags;
++	u32 bits;
++
++	for (;;) {
++		spin_lock_irqsave(&p->lock, flags);
++		if (!p->dirty || p->quiesced || p->shutting_down) {
++			spin_unlock_irqrestore(&p->lock, flags);
++			break;
++		}
++		bits = p->bits;
++		p->dirty = false;
++		spin_unlock_irqrestore(&p->lock, flags);
++
++		zxsr_shift_shared(p, bits);
 +	}
 +}
++
++static void zxsr_queue_shared_locked(struct zxsr *p)
++{
++	p->dirty = true;
++	if (!p->shutting_down && !p->quiesced)
++		queue_work(p->wq, &p->work);
++}
++#endif
 +
 +static void zxsr_led_set(struct led_classdev *cdev, enum led_brightness value)
 +{
@@ -364,55 +380,17 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +	unsigned long flags;
 +
 +	spin_lock_irqsave(&p->lock, flags);
-+	if (value) {
-+		zxsr_apply_inhibit(p, led->bit, true);
++	if (value)
 +		p->bits |= BIT(led->bit);
-+	} else {
++	else
 +		p->bits &= ~BIT(led->bit);
-+	}
-+	zxsr_shift(p);
-+	p->shifted = p->bits;
-+	spin_unlock_irqrestore(&p->lock, flags);
-+}
-+
-+/*
-+ * Sleepable path for boards that borrow spifc pads: only update the desired
-+ * bitmap here and let the workqueue coalesce multiple brightness changes into
-+ * one shared-pad shift window.
-+ */
-+static int zxsr_led_set_blocking(struct led_classdev *cdev,
-+				 enum led_brightness value)
-+{
-+	struct zxsr_led *led = container_of(cdev, struct zxsr_led, cdev);
-+	struct zxsr *p = led->parent;
-+	unsigned long flags;
-+
-+	spin_lock_irqsave(&p->lock, flags);
-+	if (value) {
-+		zxsr_apply_inhibit(p, led->bit, true);
-+		p->bits |= BIT(led->bit);
-+	} else {
-+		p->bits &= ~BIT(led->bit);
-+	}
-+	spin_unlock_irqrestore(&p->lock, flags);
-+	schedule_work(&p->work);
-+	return 0;
-+}
-+
-+static void zxsr_work_fn(struct work_struct *work)
-+{
-+	struct zxsr *p = container_of(work, struct zxsr, work);
-+	unsigned long flags;
-+
-+	/* Process context only: pinctrl_select_state() and mutex_lock() sleep. */
-+	zx_sfc_pinmux_lock(true);
-+	spin_lock_irqsave(&p->lock, flags);
-+	if (p->bits != p->shifted) {
++#if IS_ENABLED(CONFIG_SPI)
++	if (p->shared_spi)
++		zxsr_queue_shared_locked(p);
++	else
++#endif
 +		zxsr_shift(p);
-+		p->shifted = p->bits;
-+	}
 +	spin_unlock_irqrestore(&p->lock, flags);
-+	zx_sfc_pinmux_unlock();
 +}
 +
 +static ssize_t bits_show(struct device *dev, struct device_attribute *attr,
@@ -444,41 +422,82 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +
 +	spin_lock_irqsave(&p->lock, flags);
 +	p->bits = bits & GENMASK(p->nleds - 1, 0);
-+	if (!p->spifc_shared) {
++#if IS_ENABLED(CONFIG_SPI)
++	if (p->shared_spi)
++		zxsr_queue_shared_locked(p);
++	else
++#endif
 +		zxsr_shift(p);
-+		p->shifted = p->bits;
-+	}
 +	for (i = 0; i < p->nleds; i++) {
 +		if (p->leds[i].registered)
 +			p->leds[i].cdev.brightness = !!(p->bits & BIT(i));
 +	}
 +	spin_unlock_irqrestore(&p->lock, flags);
 +
-+	if (p->spifc_shared)
-+		schedule_work(&p->work);
++#if IS_ENABLED(CONFIG_SPI)
++	if (p->shared_spi)
++		flush_work(&p->work);
++#endif
 +
 +	return count;
 +}
 +static DEVICE_ATTR_RW(bits);
 +
-+static ssize_t shifts_show(struct device *dev, struct device_attribute *attr,
-+			   char *buf)
++static ssize_t quiesce_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
 +{
 +	struct zxsr *p = dev_get_drvdata(dev);
 +	unsigned long flags;
-+	unsigned long shifts;
++	bool quiesced;
 +
 +	spin_lock_irqsave(&p->lock, flags);
-+	shifts = p->shifts;
++	quiesced = p->quiesced;
 +	spin_unlock_irqrestore(&p->lock, flags);
 +
-+	return sysfs_emit(buf, "%lu\n", shifts);
++	return sysfs_emit(buf, "%u\n", quiesced ? 1U : 0U);
 +}
-+static DEVICE_ATTR_RO(shifts);
++
++static ssize_t quiesce_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++#if IS_ENABLED(CONFIG_SPI)
++	{
++		struct zxsr *p = dev_get_drvdata(dev);
++		unsigned long flags;
++
++		if (!p->shared_spi)
++			return val ? -EOPNOTSUPP : count;
++
++		spin_lock_irqsave(&p->lock, flags);
++		p->quiesced = val;
++		if (!val && p->dirty && !p->shutting_down)
++			queue_work(p->wq, &p->work);
++		spin_unlock_irqrestore(&p->lock, flags);
++
++		/*
++		 * When quiescing, wait for any in-flight shared shift to finish
++		 * and restore SPIFC pinctrl before returning. When resuming,
++		 * flush the latest latched LED state immediately.
++		 */
++		flush_work(&p->work);
++		return count;
++	}
++#else
++	return val ? -EOPNOTSUPP : count;
++#endif
++}
++static DEVICE_ATTR_RW(quiesce);
 +
 +static struct attribute *zxsr_attrs[] = {
 +	&dev_attr_bits.attr,
-+	&dev_attr_shifts.attr,
++	&dev_attr_quiesce.attr,
 +	NULL,
 +};
 +
@@ -486,20 +505,113 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +	.attrs = zxsr_attrs,
 +};
 +
-+static void zxsr_cancel_work(void *data)
++#if IS_ENABLED(CONFIG_SPI)
++static int zxsr_setup_shared_spi(struct device *dev, struct zxsr *p,
++				 struct device_node *spi_np)
 +{
-+	struct zxsr *p = data;
++	const char *state_name = "led-gpio";
++	struct device_node *gpio_np;
++	struct resource res;
++	u32 clk_bit, latch_bit;
++	u16 dir, need;
++	int ret;
 +
-+	cancel_work_sync(&p->work);
++	p->spi_ctlr = of_find_spi_controller_by_node(spi_np);
++	if (!p->spi_ctlr)
++		return -EPROBE_DEFER;
++
++	ret = devm_add_action_or_reset(dev, zxsr_put_spi_ctlr, p->spi_ctlr);
++	if (ret)
++		return ret;
++
++	if (!p->spi_ctlr->dev.parent)
++		return dev_err_probe(dev, -ENODEV,
++				     "shared SPI controller has no parent device\n");
++
++	p->spi_pinctrl = pinctrl_get(p->spi_ctlr->dev.parent);
++	if (IS_ERR(p->spi_pinctrl))
++		return dev_err_probe(dev, PTR_ERR(p->spi_pinctrl),
++				     "failed to get shared SPI pinctrl\n");
++
++	ret = devm_add_action_or_reset(dev, zxsr_put_pinctrl, p->spi_pinctrl);
++	if (ret)
++		return ret;
++
++	of_property_read_string(dev->of_node, "zte,shared-spi-pinctrl-state",
++				&state_name);
++
++	p->spi_default_state = pinctrl_lookup_state(p->spi_pinctrl,
++						    PINCTRL_STATE_DEFAULT);
++	if (IS_ERR(p->spi_default_state))
++		return dev_err_probe(dev, PTR_ERR(p->spi_default_state),
++				     "failed to lookup shared SPI default state\n");
++
++	p->spi_gpio_state = pinctrl_lookup_state(p->spi_pinctrl, state_name);
++	if (IS_ERR(p->spi_gpio_state))
++		return dev_err_probe(dev, PTR_ERR(p->spi_gpio_state),
++				     "failed to lookup shared SPI state '%s'\n",
++				     state_name);
++
++	gpio_np = of_parse_phandle(dev->of_node, "zte,shared-gpio-bank", 0);
++	if (!gpio_np)
++		return dev_err_probe(dev, -EINVAL, "missing zte,shared-gpio-bank\n");
++
++	ret = of_address_to_resource(gpio_np, 0, &res);
++	of_node_put(gpio_np);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to resolve zte,shared-gpio-bank resource\n");
++
++	p->shared_gpio_base = devm_ioremap(dev, res.start, resource_size(&res));
++	if (!p->shared_gpio_base)
++		return -ENOMEM;
++
++	ret = of_property_read_u32(dev->of_node, "zte,shared-clock-bit",
++				   &clk_bit);
++	if (ret || clk_bit >= ZXSR_GPIO_LINES)
++		return dev_err_probe(dev, ret ? ret : -EINVAL,
++				     "invalid zte,shared-clock-bit\n");
++
++	ret = of_property_read_u32(dev->of_node, "zte,shared-latch-bit",
++				   &latch_bit);
++	if (ret || latch_bit >= ZXSR_GPIO_LINES || latch_bit == clk_bit)
++		return dev_err_probe(dev, ret ? ret : -EINVAL,
++				     "invalid zte,shared-latch-bit\n");
++
++	p->shared_clk_mask = BIT(clk_bit);
++	p->shared_latch_mask = BIT(latch_bit);
++
++	/*
++	 * Ensure both shared GPIO bits are configured as outputs once during
++	 * probe; runtime updates exclusively use atomic W1S/W1C SET/CLEAR.
++	 */
++	spi_bus_lock(p->spi_ctlr);
++	need = p->shared_clk_mask | p->shared_latch_mask;
++	dir = readw(p->shared_gpio_base + ZXSR_GPIO_DIR);
++	if ((dir & need) != need)
++		writew(dir | need, p->shared_gpio_base + ZXSR_GPIO_DIR);
++	spi_bus_unlock(p->spi_ctlr);
++
++	p->wq = alloc_ordered_workqueue("leds-zx279133-sr", 0);
++	if (!p->wq)
++		return -ENOMEM;
++
++	INIT_WORK(&p->work, zxsr_shared_work);
++	ret = devm_add_action_or_reset(dev, zxsr_stop_shared_work, p);
++	if (ret)
++		return ret;
++
++	p->shared_spi = true;
++	return 0;
 +}
++#endif
 +
 +static int zxsr_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
-+	struct device_node *child;
++	struct device_node *child, *spi_np;
 +	struct zxsr *p;
 +	u32 nleds = 16;
-+	u32 delay_us;
 +	int ret;
 +
 +	of_property_read_u32(dev->of_node, "num-leds", &nleds);
@@ -513,60 +625,32 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +	p->dev = dev;
 +	p->nleds = nleds;
 +	spin_lock_init(&p->lock);
-+	p->active_high = of_property_read_bool(dev->of_node, "active-high");
-+	p->spifc_shared = of_property_read_bool(dev->of_node, "zte,spifc-shared");
-+	p->raw_mode = of_property_read_bool(dev->of_node, "zte,gpio-numbers");
 +
-+	if (of_property_read_u32(dev->of_node, "zte,delay-us", &delay_us))
-+		delay_us = p->raw_mode ? 1 : 0;
-+	if (delay_us > 100)
-+		return dev_err_probe(dev, -EINVAL, "zte,delay-us out of range\n");
-+	p->delay_us = delay_us;
++	p->data = devm_gpiod_get(dev, "data", GPIOD_OUT_HIGH);
++	if (IS_ERR(p->data))
++		return dev_err_probe(dev, PTR_ERR(p->data), "failed to get data gpio\n");
 +
-+	if (p->raw_mode) {
-+		int ngpios, i;
++	p->oe = devm_gpiod_get_optional(dev, "output-enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(p->oe))
++		return dev_err_probe(dev, PTR_ERR(p->oe), "failed to get oe gpio\n");
 +
-+		ngpios = of_property_read_variable_u32_array(dev->of_node,
-+							     "zte,gpio-numbers",
-+							     p->raw_gpio, 3,
-+							     ZXSR_GPIO_COUNT);
-+		if (ngpios < 0)
-+			return dev_err_probe(dev, ngpios,
-+					     "invalid zte,gpio-numbers\n");
-+		for (i = 0; i < ngpios; i++) {
-+			if (p->raw_gpio[i] >= ZXSR_GPIO_MAX)
-+				return dev_err_probe(dev, -EINVAL,
-+						     "gpio number %u out of range\n",
-+						     p->raw_gpio[i]);
-+		}
-+		if (!p->raw_gpio[ZXSR_GPIO_DATA] ||
-+		    !p->raw_gpio[ZXSR_GPIO_CLK] ||
-+		    !p->raw_gpio[ZXSR_GPIO_LATCH])
-+			return dev_err_probe(dev, -EINVAL,
-+					     "missing data/clk/latch gpio number\n");
-+		p->gpio_base = devm_ioremap(dev, ZXSR_GPIO_BASE,
-+					    ZXSR_GPIO_BANKS * ZXSR_GPIO_STRIDE);
-+		if (!p->gpio_base)
-+			return dev_err_probe(dev, -ENOMEM, "GPIO ioremap failed\n");
-+		p->has_oe = (ngpios > ZXSR_GPIO_OE) &&
-+			    p->raw_gpio[ZXSR_GPIO_OE] > 0;
++	p->rst = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(p->rst))
++		return dev_err_probe(dev, PTR_ERR(p->rst), "failed to get reset gpio\n");
 +
-+		/* Latch level first, then force the control pins to output. */
-+		if (ngpios > ZXSR_GPIO_RESET &&
-+		    p->raw_gpio[ZXSR_GPIO_RESET] > 0)
-+			zxsr_raw_output(p, ZXSR_GPIO_RESET, 1);
-+		if (p->has_oe)
-+			zxsr_raw_output(p, ZXSR_GPIO_OE, 1);
-+		zxsr_raw_output(p, ZXSR_GPIO_LATCH, 0);
-+		zxsr_raw_output(p, ZXSR_GPIO_CLK, 0);
-+		zxsr_raw_output(p, ZXSR_GPIO_DATA, 1);
-+		udelay(10);
++	spi_np = of_parse_phandle(dev->of_node, "zte,shared-spi", 0);
++	if (spi_np) {
++#if IS_ENABLED(CONFIG_SPI)
++		ret = zxsr_setup_shared_spi(dev, p, spi_np);
++		of_node_put(spi_np);
++		if (ret)
++			return ret;
++#else
++		of_node_put(spi_np);
++		return dev_err_probe(dev, -EOPNOTSUPP,
++				     "zte,shared-spi requires CONFIG_SPI\n");
++#endif
 +	} else {
-+		p->data = devm_gpiod_get(dev, "data", GPIOD_OUT_HIGH);
-+		if (IS_ERR(p->data))
-+			return dev_err_probe(dev, PTR_ERR(p->data),
-+					     "failed to get data gpio\n");
-+
 +		p->clk = devm_gpiod_get(dev, "clock", GPIOD_OUT_LOW);
 +		if (IS_ERR(p->clk))
 +			return dev_err_probe(dev, PTR_ERR(p->clk),
@@ -576,24 +660,6 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +		if (IS_ERR(p->latch))
 +			return dev_err_probe(dev, PTR_ERR(p->latch),
 +					     "failed to get latch gpio\n");
-+
-+		p->oe = devm_gpiod_get_optional(dev, "output-enable",
-+						GPIOD_OUT_HIGH);
-+		if (IS_ERR(p->oe))
-+			return dev_err_probe(dev, PTR_ERR(p->oe),
-+					     "failed to get oe gpio\n");
-+		p->has_oe = !!p->oe;
-+	}
-+
-+	if (p->spifc_shared) {
-+		INIT_WORK(&p->work, zxsr_work_fn);
-+		/*
-+		 * Register before LED classdevs and sysfs group so LIFO devres
-+		 * tears down triggers/sysfs first, then drains pending work.
-+		 */
-+		ret = devm_add_action_or_reset(dev, zxsr_cancel_work, p);
-+		if (ret)
-+			return ret;
 +	}
 +
 +	platform_set_drvdata(pdev, p);
@@ -601,26 +667,25 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +	/* Collect default-state="on" bits before the first hardware latch. */
 +	for_each_available_child_of_node(dev->of_node, child) {
 +		const char *state;
-+		u32 reg, inhibit;
++		u32 reg;
 +
 +		if (of_property_read_u32(child, "reg", &reg) || reg >= nleds)
 +			continue;
 +		if (!of_property_read_string(child, "default-state", &state) &&
 +		    !strcmp(state, "on"))
 +			p->bits |= BIT(reg);
-+		if (!of_property_read_u32(child, "zte,inhibit-bit", &inhibit) &&
-+		    inhibit < nleds)
-+			p->inhibit_mask[reg] |= BIT(inhibit);
 +	}
 +
-+	if (p->spifc_shared)
-+		zx_sfc_pinmux_lock(true);
-+	spin_lock_irq(&p->lock);
-+	zxsr_shift(p);
-+	p->shifted = p->bits;
-+	spin_unlock_irq(&p->lock);
-+	if (p->spifc_shared)
-+		zx_sfc_pinmux_unlock();
++#if IS_ENABLED(CONFIG_SPI)
++	if (p->shared_spi) {
++		zxsr_shift_shared(p, p->bits);
++	} else
++#endif
++	{
++		spin_lock_irq(&p->lock);
++		zxsr_shift(p);
++		spin_unlock_irq(&p->lock);
++	}
 +
 +	/*
 +	 * Register only DT-declared LED children while holding the node
@@ -645,10 +710,7 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +
 +		led->parent = p;
 +		led->bit = reg;
-+		if (p->spifc_shared)
-+			led->cdev.brightness_set_blocking = zxsr_led_set_blocking;
-+		else
-+			led->cdev.brightness_set = zxsr_led_set;
++		led->cdev.brightness_set = zxsr_led_set;
 +		led->cdev.max_brightness = 1;
 +		led->cdev.brightness = !!(p->bits & BIT(reg));
 +
@@ -680,9 +742,25 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +	if (ret)
 +		return dev_err_probe(dev, ret, "failed to add sysfs group\n");
 +
-+	dev_info(dev, "ZX279133 panel LED shift register, %u bits%s\n", nleds,
-+		 p->spifc_shared ? " (spifc-shared)" : "");
++	dev_info(dev, "ZX279133 panel LED shift register, %u bits%s\n",
++		 nleds, p->shared_spi ? " (shared SPIFC)" : "");
 +	return 0;
++}
++
++static void zxsr_shutdown(struct platform_device *pdev)
++{
++#if IS_ENABLED(CONFIG_SPI)
++	struct zxsr *p = platform_get_drvdata(pdev);
++	unsigned long flags;
++
++	if (!p || !p->shared_spi)
++		return;
++
++	spin_lock_irqsave(&p->lock, flags);
++	p->shutting_down = true;
++	spin_unlock_irqrestore(&p->lock, flags);
++	cancel_work_sync(&p->work);
++#endif
 +}
 +
 +static const struct of_device_id zxsr_of_match[] = {
@@ -693,6 +771,7 @@ polarity/delay attributes. Existing gpiod-based boards are unchanged.
 +
 +static struct platform_driver zxsr_driver = {
 +	.probe = zxsr_probe,
++	.shutdown = zxsr_shutdown,
 +	.driver = {
 +		.name = "leds-zx279133-sr",
 +		.of_match_table = zxsr_of_match,

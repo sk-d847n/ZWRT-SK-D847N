@@ -40,8 +40,11 @@ code = r"""
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "failed: %s\n", #c); exit(1); } } while (0)
 #undef _IOW
 #undef _IOR
+#undef _IOWR
 #define _IOW(magic, nr, type) (nr)
 #define _IOR(magic, nr, type) (nr)
+#define _IOWR(magic, nr, type) (nr)
+#include "nnp_uapi.h"
 """
 code += section("#define MAX_PORTS", "static volatile")
 code += r"""
@@ -53,15 +56,15 @@ static bool no_socket, lan_only, sysfs_only;
 static unsigned int local_error_at, failed_port;
 static const char *state;
 
-static int autorate_ctl_ioctl(int fd, int cmd, void *arg)
+static int autorate_ctl_ioctl(int fd, unsigned long cmd, void *arg)
 {
 	CHECK(fd == 7);
-	if (cmd == ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY) {
+	if (cmd == (unsigned long)NNP_IOC_GET_QOS_TELEMETRY) {
 		if (sysfs_only || (outage_at && step == outage_at))
 			return -1;
 		*(struct zte_npu_qos_telemetry *)arg = snap;
 	} else {
-		CHECK(cmd == ZTE_NPU_CTL_IOC_QOS_OP);
+		CHECK(cmd == (unsigned long)NNP_IOC_QOS_OP);
 		last = *(struct zte_npu_qos_op_req *)arg;
 		writes++;
 	}
@@ -157,7 +160,7 @@ static void run(uint32_t base_up, uint32_t base_down, bool dl_use_plcr, unsigned
 	uint64_t last_sock_retry_ns = 0;
 	step = writes = speed = 0;
 	state = "unset";
-	snap.version = ZTE_NPU_CTL_VERSION;
+	snap.version = NNP_UAPI_VERSION;
 	snap.flags = ZTE_NPU_QOS_TELEM_F_HW_READY | ZTE_NPU_QOS_TELEM_F_RED_VALID;
 	if (change_at)
 		snap.flags |= (1U << 15) | (1U << 24);
@@ -188,9 +191,9 @@ int main(void)
 	run(100000, 100000, false, 2);
 	CHECK(writes == 1 && !strcmp(last.ifname, "lan") && last.rate_kbps == 85000);
 	run(0, 100000, true, 2);
-	CHECK(writes == 1 && last.op == ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET);
-	CHECK(last.rate_kbps == 85000 && last.cir_kbps == 72250);
-	CHECK(last.pipe_flags == ZTE_NPU_QOS_PIPE_F_ECN_MARK);
+	/* Slot C NNP delegates write_npu_dl_pipe_rate() to per-port SET_SHAPER */
+	CHECK(writes == 1 && last.op == ZTE_NPU_QOS_OP_SET_SHAPER);
+	CHECK(!strcmp(last.ifname, "lan") && last.rate_kbps == 85000);
 	snap.ssch_red_qlen_max = 0;
 	up_kbps = 80000;
 	no_socket = true;
@@ -259,5 +262,21 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / ("test.exe" if os.name == "nt" else "test")
     c.write_text(code, encoding="utf-8")
     cc = shlex.split(os.environ.get("CC", "cc"))
-    subprocess.run(cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-o", exe, c], check=True)
+    nnp_inc = Path(__file__).resolve().parents[4] / "package/kernel/nnp/src"
+    extra_inc = ["-I", str(nnp_inc)]
+    shim = Path(tmp) / "shim" / "linux"
+    shim.mkdir(parents=True)
+    if not Path("/usr/include/linux/types.h").exists():
+        (shim / "types.h").write_text(
+            "#include <stdint.h>\n"
+            "typedef uint8_t __u8; typedef uint16_t __u16;\n"
+            "typedef uint32_t __u32; typedef uint64_t __u64;\n"
+            "typedef int8_t __s8; typedef int16_t __s16;\n"
+            "typedef int32_t __s32; typedef int64_t __s64;\n",
+            encoding="utf-8",
+        )
+        (shim / "ioctl.h").write_text("/* host shim */\n", encoding="utf-8")
+    (shim / "zte_flow_audit.h").write_text("/* host shim */\n", encoding="utf-8")
+    extra_inc += ["-I", str(Path(tmp) / "shim")]
+    subprocess.run(cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra_inc, "-o", exe, c], check=True)
     subprocess.run([exe], check=True)

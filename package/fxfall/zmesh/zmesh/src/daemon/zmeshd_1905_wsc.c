@@ -224,26 +224,68 @@ static void parse_assoc_clients_tlv(struct zmeshd_state *st, int idx,
 				   sweep_ts - ZMESH_METRICS_KEEP_MS : 1U);
 }
 
+/* Accept one complete, unambiguous vector. A malformed or absent extension
+ * never prevents processing the standard metrics, including multi-BSS ones. */
+static const uint8_t *sta_caps_for_metrics(const struct zmesh_tlv_index *tlvs)
+{
+	const uint8_t *caps = NULL;
+	size_t count = 0U, len = 0U;
+	uint16_t i;
+
+	if (tlvs->truncated)
+		return NULL;
+	for (i = 0U; i < tlvs->count; ++i) {
+		const struct zmesh_tlv_span *t = &tlvs->items[i];
+
+		if (t->type == ZMESH_TLV_ASSOC_STA_LINK_METRIC) {
+			if (t->len != 26U || t->val[6] != 1U)
+				return NULL;
+			count++;
+		} else if (t->type == ZMESH_TLV_VENDOR_SPECIFIC && t->len >= ZMESH_EXT_HDR_LEN &&
+			   memcmp(t->val, ZMESH_EXT_OUI, 3U) == 0 && t->val[3] == ZMESH_EXT_MAGIC &&
+			   t->val[4] == ZMESH_EXT_VERSION && t->val[5] == ZMESH_EXT_SUB_STA_CAPS) {
+			if (caps || t->val[6] != 0U)
+				return NULL;
+			caps = t->val + ZMESH_EXT_HDR_LEN;
+			len = t->len - ZMESH_EXT_HDR_LEN;
+		}
+	}
+	if (!caps || len != count)
+		return NULL;
+	for (i = 0U; i < count; ++i) {
+		uint8_t gen = caps[i] & ZMESH_STA_GEN_MASK;
+
+		if ((gen && gen < 4U) || (caps[i] & ~(ZMESH_STA_GEN_MASK | ZMESH_STA_RRM | ZMESH_STA_BTM)))
+			return NULL;
+	}
+	return caps;
+}
+
 ZMESH_NOINLINE
 static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
 					const struct zmesh_tlv_index *tlvs)
 {
+	const uint8_t *caps;
+	size_t row = 0U;
 	uint16_t ti;
 
 	if (!st || idx < 0 || (size_t)idx >= st->node_count || !tlvs)
 		return;
+	caps = sta_caps_for_metrics(tlvs);
 	for (ti = 0U; ti < tlvs->count; ++ti) {
 		const struct zmesh_tlv_span *t = &tlvs->items[ti];
 		struct zmesh_client_ir cli;
 		const char *bname;
 
 		if (t->type == ZMESH_TLV_ASSOC_STA_LINK_METRIC) {
+			uint8_t data = caps ? caps[row++] : 0U;
+
 			if (!zmesh_1905_parse_sta_link_metrics(t->val, t->len, &cli))
 				continue;
 			bname = resolve_band_for_bssid(&st->nodes[idx], cli.bssid);
 			if (bname[0])
 				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
-			host_report_client(st, st->nodes[idx].al_mac, &cli);
+			zmeshd_report_client(st, st->nodes[idx].al_mac, &cli, data);
 		} else if (t->type == ZMESH_TLV_EXT_ASSOC_STA_METRIC) {
 			uint8_t smac[6], bmac[6];
 			uint16_t dlm = 0U, ulm = 0U;
@@ -863,7 +905,7 @@ static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 }
 
 /*
- * Stock ZTE agents (G1615 multiapd) send one M1 per radio band and learn
+ * Compatible ZTE EasyMesh agents send one M1 per radio band and learn
  * one fronthaul BSS per WSC TLV of the M2, in TLV order; that order is the
  * "SSID index" of their ACD vendor queries (proto_zte_oem.c). Answer such
  * an M1 with every BSS of that band from st->fh, so the M2 and the ACD
@@ -892,10 +934,9 @@ static bool wsc_peer_is_zte(const struct zmeshd_state *st, const uint8_t src_mac
 }
 
 /*
- * M2 Manufacturer for a stock ZTE agent. multiapd (acd_client.c) enters
- * its ACD vendor phase after the M2 only when the M2 Manufacturer equals
- * (strcmp) an entry of its ZTE manufacturer list, which holds its own
- * manufacturer; with any other value it skips the vendor phase and
+ * M2 Manufacturer for a compatible ZTE agent: it enters its ACD vendor
+ * phase after the M2 only when the M2 Manufacturer matches its own
+ * manufacturer string; with any other value it skips the vendor phase and
  * enables its SSIDs by default. So echo the agent's own M1 Manufacturer;
  * when the M1 carried none, keep "ZWRT" (NULL).
  */
@@ -962,8 +1003,10 @@ static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 	rc = host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, 0U,
 				 st->m2_tlv_buf, len);
 	zmesh_wipe_secret(st->m2_tlv_buf, len);
-	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu acd=%d rc=%d\n",
-		band_name((uint8_t)band), n, len, wsc_m2_manufacturer(st) != NULL, rc);
+	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu map=0x%02x acd=%d rc=%d\n",
+		band_name((uint8_t)band), n, len,
+		(unsigned)(st->wsc_sess.map_bss_flags ? st->wsc_sess.map_bss_flags : 0x20U),
+		wsc_m2_manufacturer(st) != NULL, rc);
 	return rc == (int)ZMESH_OK;
 }
 
@@ -1294,6 +1337,9 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 	if (nidx >= 0 && with_acl)
 		st->node_renew[nidx].acl = true;
 
+	/* EasyMesh Multi-AP Backhaul BSS (0x60 = FH|BH) when wireless/auto backhaul is enabled */
+	st->wsc_sess.map_bss_flags = (st->bh_policy != ZMESH_BH_MODE_WIRED) ? 0x60U : 0x20U;
+
 	if (wsc_m2_per_band(st, src_mac, ruid, mid, tlvs)) {
 		wsc_m2_sent(st, src_mac, widx, bands);
 	} else if (wsc_m2_split(st, tlvs, st->m2_intents, rf)) {
@@ -1326,8 +1372,9 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 					log_akm = st->intent.akm_mask_5g;
 			}
 		}
-		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
-			txlen, log_ssid, (unsigned)log_akm);
+		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x map=0x%02x\n",
+			txlen, log_ssid, (unsigned)log_akm,
+			(unsigned)(st->wsc_sess.map_bss_flags ? st->wsc_sess.map_bss_flags : 0x20U));
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
 		wsc_m2_sent(st, src_mac, widx, bands);
 	}

@@ -4,11 +4,9 @@
  * Wire format: IEEE 1905.1 TLV 0x0B -> OUI(00:19:C6) | ver(01/02) | b/s | cls | sub
  * Strictly wire-level protocol translator (zero SoC/NPU dependency).
  *
- * As controller it also answers the ZTE ACD vendor queries of stock ZTE
- * EasyMesh agents (G1615 multiapd): an agent that gets no reply goes back
- * to AP-Autoconfig Search. Layouts follow the stock server and client in
- * the G1615 multiapd (source/acd/vendor_wlan_func.c, vendor_message.c,
- * acd_client.c).
+ * As controller it also answers the ZTE ACD vendor extension queries from
+ * compatible EasyMesh agents so they do not fall back to AP-Autoconfig Search.
+ * TLV wire layouts follow the observed OUI 00:19:C6 vendor extension format.
  */
 #include "zmesh_1905.h"
 #include "zmesh_mod_abi.h"
